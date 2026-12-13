@@ -1,0 +1,2285 @@
+openapi: 3.0.3
+info:
+  title: Starter Kit API
+  version: "1.0"
+  description: |
+    The versioned `/api/v1` backend shared by the React admin panel and the
+    Flutter mobile app (build plan Section 2 — "one function used by both").
+    Every endpoint below is used by both clients through this single
+    implementation; there is no separate mobile-only API.
+
+    ## Authentication
+
+    Two auth modes are supported on the *same* endpoints:
+
+    - **Session (React/SPA)**: log in via `POST /auth/login` from a
+      same-origin request. Laravel Sanctum treats the request as stateful
+      when its `Referer` header matches a configured stateful domain, so
+      the browser's session cookie is used automatically. State-changing
+      requests also need the `X-XSRF-TOKEN` header, read from the
+      `XSRF-TOKEN` cookie (fetch `GET /sanctum/csrf-cookie` first).
+    - **Bearer token (Flutter/mobile, or any non-browser client)**: the
+      same login/register endpoints return a `token` field when the
+      request is *not* recognized as stateful. Send it as
+      `Authorization: Bearer <token>` on every subsequent request.
+
+    A handful of routes (magic-link completion, email verification,
+    social login redirect/callback) always require a real browser session
+    regardless of auth mode, since they're links clicked from an email or
+    an OAuth provider redirect — see each operation's description.
+
+    ## Errors
+
+    Validation failures return `422` with `{message, errors}` (Laravel's
+    default shape). A step-up action that needs a recently-confirmed
+    password (`POST /auth/confirm-password`) but doesn't have one returns
+    `423 Locked`. Authorization failures return `403`; missing/expired
+    auth returns `401`.
+
+    ## Rate limits
+
+    Every route has a general ceiling of 120 requests/minute, keyed by
+    user id when authenticated or by IP otherwise (exceeding it returns
+    `429`). A handful of sensitive routes (login, register, password
+    reset, magic link, 2FA challenge, passkeys, social login) have their
+    own narrower limit — see that operation's description.
+
+    ## Concurrent sessions
+
+    When `security.max_concurrent_sessions` is set above 0 (System
+    settings > Security), logging in past that limit revokes the
+    oldest existing session/token to make room for the new one — the
+    new login always succeeds, older ones quietly drop off. Off by
+    default (0 = unlimited).
+  contact:
+    name: Build plan
+    url: about:blank
+servers:
+  - url: /api/v1
+    description: Versioned API root (same origin as the web app)
+tags:
+  - name: Auth
+    description: Registration, login, password/email/2FA-adjacent flows, social login, impersonation.
+  - name: Two-Factor
+    description: TOTP-based two-factor authentication.
+  - name: Passkeys
+    description: WebAuthn passkey registration and login.
+  - name: Profile
+    description: The authenticated user's own profile and avatar.
+  - name: Sessions
+    description: The authenticated user's active sessions and API tokens.
+  - name: Notifications
+    description: 'The authenticated user''s own in-app database notifications (password changes, new-device sign-ins, etc.) — always written regardless of which extra Communications channels (Slack/SMS/etc.) are also enabled.'
+  - name: Social Accounts
+    description: Linked OAuth provider accounts.
+  - name: Settings
+    description: Public branding and admin-editable system settings.
+  - name: Dashboard
+    description: The system overview widgets shown on the dashboard, gated by the standalone `core.dashboard.view_overview` permission.
+  - name: Admin - Users
+    description: Full user lifecycle management. Split between full-admin (`super-admin`) and the delegated helpdesk tier (`level2`, via `core.users.view`/`core.users.moderate` permissions) — see each operation.
+  - name: Admin - Audit Log
+    description: The immutable trail of every administrative action.
+  - name: Admin - Elevation
+    description: Just-in-time, time-boxed admin access grants.
+  - name: Admin - IP Allowlist
+    description: Restricts the admin panel to specific networks for non-full-admin roles.
+  - name: Admin - Roles & Permissions
+    description: Permissions are system-defined (config/permissions.php) and never created through this API — only assigned to a role, or directly to a user. Gated by the `core.roles.manage` permission itself, not a hardcoded role, so it can be delegated like any other permission.
+  - name: Terms of Service
+    description: Acceptance tracking, so a material ToS change can force re-acceptance. Off by default — see `compliance.terms_version`.
+  - name: Me
+    description: Who-am-I.
+
+paths:
+  /user:
+    get:
+      tags: [Me]
+      summary: Get the authenticated user
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: The authenticated user (not wrapped in `data`)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/User'
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  # ---------------------------------------------------------------- Auth --
+  /auth/register:
+    post:
+      tags: [Auth]
+      summary: Register a new account
+      description: Rate-limited (`throttle:register`, 5/min per email+IP). Logs the new user straight in — no email-verification gate on the response itself, though the account starts unverified.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email, password, password_confirmation]
+              properties:
+                name: { type: string, maxLength: 255 }
+                email: { type: string, format: email, maxLength: 255 }
+                password: { type: string, format: password }
+                password_confirmation: { type: string, format: password }
+                recaptcha_token: { type: string, description: Required only when reCAPTCHA is configured (Settings > reCAPTCHA). }
+      responses:
+        '200': { $ref: '#/components/responses/AuthSuccess' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /auth/login:
+    post:
+      tags: [Auth]
+      summary: Log in
+      description: 'Rate-limited (`throttle:login`, 5/min per email+IP). If the account has 2FA enabled, returns `{two_factor: true}` instead of a session/token and the client must follow up with `POST /auth/two-factor-challenge`.'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email: { type: string, format: email }
+                password: { type: string, format: password }
+                remember: { type: boolean }
+                recaptcha_token: { type: string, description: Required only when reCAPTCHA is configured. }
+      responses:
+        '200':
+          description: Either a completed login or a 2FA challenge marker
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/AuthSuccessBody'
+                  - type: object
+                    properties:
+                      two_factor: { type: boolean, enum: [true] }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /auth/logout:
+    post:
+      tags: [Auth]
+      summary: Log out
+      description: If the session is currently impersonating another user, this stops the impersonation and returns to the admin instead of logging out entirely.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: Logged out, or impersonation stopped
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  message: { type: string, enum: ['Logged out.', 'Stopped impersonating.'] }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+
+  /auth/two-factor-challenge:
+    post:
+      tags: [Auth]
+      summary: Complete login with a 2FA code or recovery code
+      description: 'Rate-limited (`throttle:two-factor`). Continues a login started by `POST /auth/login` when it returned `{two_factor: true}` — requires the intermediate login session, so this only works for session-mode (browser) clients.'
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code: { type: string, nullable: true, description: TOTP code. }
+                recovery_code: { type: string, nullable: true }
+      responses:
+        '200': { $ref: '#/components/responses/AuthSuccess' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /auth/forgot-password:
+    post:
+      tags: [Auth]
+      summary: Request a password reset email
+      description: Rate-limited (`throttle:password-reset`). Always returns the same message, whether or not the account exists, to avoid email enumeration.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /auth/reset-password:
+    post:
+      tags: [Auth]
+      summary: Reset a password using an emailed token
+      description: Rate-limited (`throttle:password-reset`).
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, email, password, password_confirmation]
+              properties:
+                token: { type: string }
+                email: { type: string, format: email }
+                password: { type: string, format: password }
+                password_confirmation: { type: string, format: password }
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /auth/confirm-password:
+    post:
+      tags: [Auth]
+      summary: Re-confirm the current password (step-up auth)
+      description: Required before any endpoint gated by `api.password.confirm` (e.g. deleting a user, disabling someone's 2FA, registering a passkey). The confirmation lasts for `auth.password_timeout` seconds (default 900).
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password]
+              properties:
+                password: { type: string, format: password }
+      responses:
+        '201':
+          description: Password confirmed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  confirmed: { type: boolean, enum: [true] }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /auth/confirmed-password-status:
+    get:
+      tags: [Auth]
+      summary: Check whether the password was recently confirmed
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - in: query
+          name: seconds
+          schema: { type: integer }
+          description: Override the confirmation window (default `auth.password_timeout`, 900s).
+      responses:
+        '200':
+          description: Confirmation status
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  confirmed: { type: boolean }
+
+  /auth/email/verification-notification:
+    post:
+      tags: [Auth]
+      summary: Resend the email verification link
+      description: Rate-limited to 6/min.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: 'Whether the notification was actually sent (already-verified accounts get `sent: false`)'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  sent: { type: boolean }
+
+  /auth/email/verify/{id}/{hash}:
+    get:
+      tags: [Auth]
+      summary: Complete email verification
+      description: |
+        **Lives under the `web` guard (routes/auth.php), not `/api/v1` in practice** — despite the path, this is the link emailed to the user and always requires an existing browser session plus a valid signed URL; it is never called directly by a bearer-token client. A browser request redirects to the app; a request with `Accept: application/json` gets the JSON body below instead.
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+        - in: path
+          name: hash
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Verified (JSON clients only)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/User' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /auth/magic-link:
+    post:
+      tags: [Auth]
+      summary: Request a passwordless sign-in link
+      description: Rate-limited (`throttle:magic-link`). Always returns the same message regardless of whether the account exists.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email: { type: string, format: email }
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /auth/magic-link/{id}/{token}:
+    get:
+      tags: [Auth]
+      summary: Complete a magic-link sign-in
+      description: '**Lives under the `web` guard (routes/auth.php)** — the link clicked from the emailed message. Logs in via the session guard and regenerates the session.'
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+        - in: path
+          name: token
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Signed in (JSON clients only)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/User' }
+
+  /auth/{provider}/redirect:
+    get:
+      tags: [Auth]
+      summary: Start a social login
+      description: '**Lives under the `web` guard (routes/auth.php)**. Rate-limited (`throttle:social`). Browser-only — redirects to the provider''s consent screen.'
+      parameters:
+        - in: path
+          name: provider
+          required: true
+          schema: { type: string, enum: [google, github] }
+      responses:
+        '302': { description: Redirect to the OAuth provider }
+
+  /auth/{provider}/callback:
+    get:
+      tags: [Auth]
+      summary: Complete a social login
+      description: '**Lives under the `web` guard (routes/auth.php)**. Rate-limited (`throttle:social`).'
+      parameters:
+        - in: path
+          name: provider
+          required: true
+          schema: { type: string, enum: [google, github] }
+      responses:
+        '200':
+          description: Signed in (JSON clients only)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/User' }
+        '422':
+          description: The provider account couldn't be used to sign in (e.g. unverified email upstream)
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Message' }
+
+  /auth/impersonate/{user}:
+    post:
+      tags: [Auth]
+      summary: Start impersonating a user
+      description: Session-only (bearer-token clients can never impersonate). Requires full admin (`manage-users`). Blocked for self, for an already-active impersonation, and for a target with an unverified email.
+      security: [{ sanctumSession: [] }]
+      parameters:
+        - in: path
+          name: user
+          required: true
+          schema: { type: integer }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [reason]
+              properties:
+                mode: { type: string, enum: [full, read_only], default: full }
+                reason: { type: string, maxLength: 255 }
+      responses:
+        '200':
+          description: Now signed in as the target
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/User' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /auth/impersonate/stop:
+    post:
+      tags: [Auth]
+      summary: Stop impersonating and return to the admin account
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: Restored the admin session (or a no-op if not impersonating)
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    oneOf:
+                      - $ref: '#/components/schemas/User'
+                      - type: 'null'
+
+  # --------------------------------------------------------- Two-Factor --
+  /auth/two-factor:
+    post:
+      tags: [Two-Factor]
+      summary: Enable two-factor authentication
+      description: Generates a new secret. Requires a recently confirmed password (`api.password.confirm`).
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                force: { type: boolean, description: Regenerate even if already enabled. }
+      responses:
+        '204': { description: Enabled }
+        '423': { $ref: '#/components/responses/StepUpRequired' }
+    delete:
+      tags: [Two-Factor]
+      summary: Disable two-factor authentication
+      description: Requires a recently confirmed password.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Disabled }
+        '423': { $ref: '#/components/responses/StepUpRequired' }
+
+  /auth/two-factor/confirm:
+    post:
+      tags: [Two-Factor]
+      summary: Confirm two-factor setup with a code from the authenticator app
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                code: { type: string }
+      responses:
+        '204': { description: Confirmed }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /auth/two-factor/qr-code:
+    get:
+      tags: [Two-Factor]
+      summary: Get the setup QR code
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: QR code SVG and otpauth URL, or an empty object if 2FA isn't enabled yet
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  svg: { type: string }
+                  url: { type: string }
+
+  /auth/two-factor/secret-key:
+    get:
+      tags: [Two-Factor]
+      summary: Get the raw TOTP secret key
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: Secret key
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  secretKey: { type: string }
+        '404': { $ref: '#/components/responses/NotFound' }
+
+  /auth/two-factor/recovery-codes:
+    get:
+      tags: [Two-Factor]
+      summary: Get the current recovery codes
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: A bare array of codes (not wrapped in `data`)
+          content:
+            application/json:
+              schema:
+                type: array
+                items: { type: string }
+    post:
+      tags: [Two-Factor]
+      summary: Regenerate recovery codes
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Regenerated }
+
+  # ----------------------------------------------------------- Passkeys --
+  /auth/passkeys/login/options:
+    get:
+      tags: [Passkeys]
+      summary: Get WebAuthn options to log in with a passkey
+      description: Rate-limited (`throttle:passkeys`). Requires a browser session (`501` otherwise).
+      responses:
+        '200':
+          description: Opaque WebAuthn `PublicKeyCredentialRequestOptions`
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  options: { type: object }
+
+  /auth/passkeys/login:
+    post:
+      tags: [Passkeys]
+      summary: Log in with a passkey
+      description: Rate-limited (`throttle:passkeys`). Logs in via the session guard.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasskeyCredentialAssertion'
+      responses:
+        '200':
+          description: Signed in
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  redirect: { type: string }
+
+  /auth/passkeys/confirm/options:
+    get:
+      tags: [Passkeys]
+      summary: Get WebAuthn options to confirm identity with a passkey
+      description: Alternative to `POST /auth/confirm-password` for step-up auth.
+      security: [{ sanctumSession: [] }]
+      responses:
+        '200':
+          description: Opaque WebAuthn request options
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  options: { type: object }
+
+  /auth/passkeys/confirm:
+    post:
+      tags: [Passkeys]
+      summary: Confirm identity with a passkey (step-up auth)
+      security: [{ sanctumSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/PasskeyCredentialAssertion'
+      responses:
+        '200':
+          description: Confirmed
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  redirect: { type: string }
+
+  /auth/passkeys/options:
+    get:
+      tags: [Passkeys]
+      summary: Get WebAuthn options to register a new passkey
+      description: Requires a recently confirmed password.
+      security: [{ sanctumSession: [] }]
+      responses:
+        '200':
+          description: Opaque WebAuthn `PublicKeyCredentialCreationOptions`
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  options: { type: object }
+        '423': { $ref: '#/components/responses/StepUpRequired' }
+
+  /auth/passkeys:
+    post:
+      tags: [Passkeys]
+      summary: Register a new passkey
+      description: Requires a recently confirmed password.
+      security: [{ sanctumSession: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, credential]
+              properties:
+                name: { type: string, maxLength: 255 }
+                credential: { type: object, description: WebAuthn attestation response. }
+      responses:
+        '200':
+          description: Registered
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [passkey-registered] }
+                  id: { type: string }
+                  name: { type: string }
+        '423': { $ref: '#/components/responses/StepUpRequired' }
+
+  /auth/passkeys/{passkey}:
+    delete:
+      tags: [Passkeys]
+      summary: Delete a passkey
+      description: Requires a recently confirmed password. Only the owning user may delete their own passkey.
+      security: [{ sanctumSession: [] }]
+      parameters:
+        - in: path
+          name: passkey
+          required: true
+          schema: { type: string }
+      responses:
+        '200':
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, enum: [passkey-deleted] }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '423': { $ref: '#/components/responses/StepUpRequired' }
+
+  # ------------------------------------------------------------ Profile --
+  /profile:
+    put:
+      tags: [Profile]
+      summary: Update the authenticated user's profile
+      description: Changing the email un-verifies it and sends a security notification to both the old and new address (Section 6.10).
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email]
+              properties:
+                name: { type: string, maxLength: 255 }
+                email: { type: string, format: email, maxLength: 255 }
+                phone: { type: string, maxLength: 30, nullable: true }
+                job_title: { type: string, maxLength: 255, nullable: true }
+                bio: { type: string, maxLength: 1000, nullable: true }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/User' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /profile/password:
+    put:
+      tags: [Profile]
+      summary: Change the authenticated user's own password
+      description: Requires the current password. The same implementation the web settings page's password form uses (Settings\SecurityController) — previously that was a web-only route with no API equivalent, which meant a Flutter client had no way to change its own password at all. Sends a security notification (Section 6.10) with the device/IP/time and a "wasn't you?" link.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, password, password_confirmation]
+              properties:
+                current_password: { type: string, format: password }
+                password: { type: string, format: password }
+                password_confirmation: { type: string, format: password }
+      responses:
+        '204': { description: Changed }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /profile/avatar:
+    post:
+      tags: [Profile]
+      summary: Upload an avatar
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [avatar]
+              properties:
+                avatar: { type: string, format: binary, description: 'Image, max 2MB.' }
+      responses:
+        '200':
+          description: Uploaded
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      avatar_url: { type: string }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Profile]
+      summary: Remove the current avatar
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+
+  /profile/export:
+    get:
+      tags: [Admin - Users]
+      summary: Download a copy of a user's data
+      description: Requires `core.users.export` — not available to the user themselves or to anyone without it. Audit-logged as `admin.user.data_exported`. Excludes secrets (password hash, 2FA secret, passkey credential material, API tokens); includes everything else the app holds about the account, plus every audit log entry where the user is the causer or the subject.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      responses:
+        '200':
+          description: A full snapshot of the account's data
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      profile: { type: object }
+                      roles:
+                        type: array
+                        items: { type: string }
+                      social_accounts:
+                        type: array
+                        items: { type: object, properties: { provider: { type: string }, created_at: { type: string, format: date-time } } }
+                      passkeys:
+                        type: array
+                        items: { type: object, properties: { name: { type: string }, authenticator: { type: string, nullable: true }, last_used_at: { type: string, format: date-time, nullable: true }, created_at: { type: string, format: date-time } } }
+                      device_tokens:
+                        type: array
+                        items: { type: object, properties: { platform: { type: string }, created_at: { type: string, format: date-time } } }
+                      sessions:
+                        type: array
+                        items: { $ref: '#/components/schemas/Session' }
+                      audit_log:
+                        type: array
+                        items: { type: object }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /profile/device-tokens:
+    post:
+      tags: [Profile]
+      summary: Register a push-notification device token
+      description: |
+        Groundwork for the Flutter mobile client's push notifications — a
+        registry only; this app doesn't send a push itself, so there's no
+        FCM/APNs dependency here. A token is globally unique but can move
+        accounts (e.g. a different user signs into the app on the same
+        physical device), so registering an already-known token reassigns
+        it rather than erroring.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, platform]
+              properties:
+                token: { type: string, maxLength: 255 }
+                platform: { type: string, enum: [ios, android, web] }
+      responses:
+        '204': { description: Registered }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Profile]
+      summary: Unregister a push-notification device token
+      description: A no-op if the token doesn't belong to the authenticated user.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token: { type: string }
+      responses:
+        '204': { description: Unregistered }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  # ----------------------------------------------------------- Sessions --
+  /sessions:
+    get:
+      tags: [Sessions]
+      summary: List active sessions and API tokens
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: Sessions and tokens, most recently active first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Session' }
+
+  /sessions/revoke-others:
+    post:
+      tags: [Sessions]
+      summary: Log out every other session and token
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+
+  /sessions/{id}:
+    delete:
+      tags: [Sessions]
+      summary: Revoke one session or token
+      description: 'A no-op if `id` doesn''t belong to the authenticated user.'
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: string }
+          description: 'The composite id from `GET /sessions`, e.g. `web:abc123` or `token:42`.'
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+
+  # ----------------------------------------------------- Notifications --
+  /notifications:
+    get:
+      tags: [Notifications]
+      summary: List the authenticated user's notifications
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - in: query
+          name: unread_only
+          schema: { type: boolean }
+        - in: query
+          name: page
+          schema: { type: integer, default: 1 }
+        - in: query
+          name: per_page
+          schema: { type: integer, default: 20, maximum: 100 }
+      responses:
+        '200':
+          description: Paginated, most recent first
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Notification' }
+
+  /notifications/unread-count:
+    get:
+      tags: [Notifications]
+      summary: Get the unread notification count
+      description: Polled by the notification bell for its badge count.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: Unread count
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  count: { type: integer }
+
+  /notifications/read-all:
+    patch:
+      tags: [Notifications]
+      summary: Mark every unread notification as read
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+
+  /notifications/{notification}/read:
+    patch:
+      tags: [Notifications]
+      summary: Mark one notification as read
+      description: 'Scoped to the authenticated user''s own notifications — 404s for any other user''s notification id.'
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: notification
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: The now-read notification
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/Notification' }
+
+  /notifications/{notification}:
+    delete:
+      tags: [Notifications]
+      summary: Delete (dismiss) a notification
+      description: 'Scoped to the authenticated user''s own notifications — 404s for any other user''s notification id.'
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: notification
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '204': { description: Deleted }
+
+  # --------------------------------------------------- Social Accounts --
+  /social-accounts:
+    get:
+      tags: [Social Accounts]
+      summary: List linked social accounts
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: Linked accounts
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/SocialAccount' }
+
+  /social-accounts/{id}:
+    delete:
+      tags: [Social Accounts]
+      summary: Unlink a social account
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: id
+          required: true
+          schema: { type: integer }
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+
+  # -------------------------------------------------------- Settings --
+  /settings/public:
+    get:
+      tags: [Settings]
+      summary: Get public branding settings
+      description: No authentication required — used by the sign-in/register screens for the logo and reCAPTCHA site key.
+      responses:
+        '200':
+          description: Public settings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/PublicSettings' }
+
+  /settings/system:
+    get:
+      tags: [Settings]
+      summary: Get every system setting, grouped
+      description: Requires at least one settings-page permission (`core.branding.manage`, `core.mail.manage`, `core.sign_in.manage`, `core.compliance.manage`, `core.security_policy.manage`, `core.communications.manage`, `core.tables.manage`). Only the groups the caller's permissions cover are returned; a PUT that touches any other group is refused with 403 and changes nothing. A secret's stored value is never returned — only `has_value`.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: Grouped settings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/SystemSettings' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    put:
+      tags: [Settings]
+      summary: Update system settings
+      description: A key omitted or left blank keeps its current stored value — this is how a secret is saved once and never re-entered. Every actually-changed key is recorded in the audit log with before/after values (a secret's value is never included, only that it changed).
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              description: 'Nested by dotted key, e.g. `{"mail": {"host": "smtp.example.com"}}`. See GET /settings/system for the full key list.'
+      responses:
+        '200':
+          description: Updated settings
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/SystemSettings' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /settings/system/logo:
+    post:
+      tags: [Settings]
+      summary: Upload the light-mode logo
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [logo]
+              properties:
+                logo: { type: string, format: binary, description: 'Image, max 2MB.' }
+      responses:
+        '200':
+          description: Uploaded
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { type: object, properties: { logo_url: { type: string } } } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    delete:
+      tags: [Settings]
+      summary: Reset the light-mode logo to default
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+
+  /settings/system/logo-dark:
+    post:
+      tags: [Settings]
+      summary: Upload the dark-mode logo
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [logo]
+              properties:
+                logo: { type: string, format: binary, description: 'Image, max 2MB. Field name is `logo`, same as the light-mode endpoint.' }
+      responses:
+        '200':
+          description: Uploaded
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { type: object, properties: { logo_dark_url: { type: string } } } } }
+    delete:
+      tags: [Settings]
+      summary: Reset the dark-mode logo to default
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+
+  /settings/system/favicon:
+    post:
+      tags: [Settings]
+      summary: Upload the favicon
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [favicon]
+              properties:
+                favicon: { type: string, format: binary, description: 'ico/png/svg/jpg/jpeg/gif/webp, max 1MB.' }
+      responses:
+        '200':
+          description: Uploaded
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { type: object, properties: { favicon_url: { type: string } } } } }
+    delete:
+      tags: [Settings]
+      summary: Reset the favicon to default
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+
+  /settings/system/communications/{channel}/test:
+    post:
+      tags: [Settings]
+      summary: Send a test message through a communication channel
+      description: Requires `core.mail.manage` or `core.communications.manage` for email, `core.communications.manage` for the other channels. Sends one real message using the SAVED settings (email, slack, sms, whatsapp or telegram) and reports what happened. Always 200 for a completed attempt — `data.ok` says whether it worked and `data.message` carries the actual error (e.g. the SMTP or API response) when it did not. Throttled to 10/minute.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: channel
+          required: true
+          schema: { type: string, enum: [email, slack, sms, whatsapp, telegram] }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                to: { type: string, format: email, description: 'Email channel only — recipient; defaults to the signed-in admin.' }
+      responses:
+        '200':
+          description: Test result
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      ok: { type: boolean }
+                      message: { type: string }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '404': { description: Unknown channel }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /settings/system/modules:
+    get:
+      tags: [Settings]
+      summary: List modules and whether each is enabled
+      description: Requires `core.modules.manage`. `core` is always on; anything registered in `config/modules.php` can be switched off.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: Registered modules
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      type: object
+                      properties:
+                        key: { type: string, example: billing }
+                        label: { type: string }
+                        description: { type: string }
+                        always_on: { type: boolean }
+                        enabled: { type: boolean }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /settings/system/modules/{module}:
+    put:
+      tags: [Settings]
+      summary: Enable or disable a module
+      description: Requires `core.modules.manage`. A disabled module's routes 404, its permissions are hidden and denied (even for super-admin) and its service provider is not registered; role assignments are kept. The `core` module cannot be disabled. Audit-logged as `admin.module.enabled` / `admin.module.disabled`.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: module
+          required: true
+          schema: { type: string }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+      responses:
+        '200': { description: Updated }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /settings/system/layouts:
+    get:
+      tags: [Settings]
+      summary: Get each role's default theme layout
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: 'Map of role name to layout'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/RoleLayoutMap' }
+    put:
+      tags: [Settings]
+      summary: Update each role's default theme layout
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [layouts]
+              properties:
+                layouts:
+                  type: object
+                  additionalProperties: { type: string, enum: [sideblock, main-layout] }
+                  description: 'Keyed by role name. Unknown roles or invalid layout values are silently skipped.'
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { $ref: '#/components/schemas/RoleLayoutMap' }
+
+  # --------------------------------------------------------- Admin: Users --
+  /admin/users:
+    get:
+      tags: [Admin - Users]
+      summary: List/search users
+      description: Requires `core.users.view` (full admin, or the helpdesk tier).
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - in: query
+          name: search
+          schema: { type: string }
+          description: Matches name or email.
+        - in: query
+          name: page
+          schema: { type: integer }
+      responses:
+        '200': { $ref: '#/components/responses/AdminUserList' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Admin - Users]
+      summary: Create a user
+      description: Requires full admin (`manage-users`). The account gets a random password nobody sees; the new user receives a password-reset email to set their own.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, email]
+              properties:
+                name: { type: string, maxLength: 255 }
+                email: { type: string, format: email, maxLength: 255 }
+                roles:
+                  type: array
+                  items: { type: string }
+                verify_email:
+                  type: boolean
+                  description: When true, the account is created already verified and no verification email is sent (the password-reset invite still goes out either way).
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: '#/components/schemas/AdminUser' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /admin/users/bulk-suspend:
+    post:
+      tags: [Admin - Users]
+      summary: Suspend multiple users
+      description: Requires `core.users.moderate` (full admin, or the helpdesk tier). Skips (and reports) the caller's own account.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BulkUserIdsRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/BulkActionResult' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /admin/users/bulk-reactivate:
+    post:
+      tags: [Admin - Users]
+      summary: Reactivate multiple users
+      description: Requires `core.users.moderate` (full admin, or the helpdesk tier).
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BulkUserIdsRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/BulkActionResult' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /admin/users/bulk-delete:
+    post:
+      tags: [Admin - Users]
+      summary: Delete (deactivate) multiple users
+      description: Requires full admin and a recently confirmed password. Each user is soft-deactivated (Section 6.4's lifecycle), not hard-deleted; skips the caller's own account and guards the last remaining super-admin.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BulkUserIdsRequest' }
+      responses:
+        '200': { $ref: '#/components/responses/BulkActionResult' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '423': { $ref: '#/components/responses/StepUpRequired' }
+
+  /admin/users/{user}:
+    patch:
+      tags: [Admin - Users]
+      summary: Update a user's profile fields
+      description: Requires full admin.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string, maxLength: 255 }
+                email: { type: string, format: email, maxLength: 255 }
+                phone: { type: string, maxLength: 255, nullable: true }
+                job_title: { type: string, maxLength: 255, nullable: true }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: '#/components/schemas/AdminUser' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+    delete:
+      tags: [Admin - Users]
+      summary: Delete (deactivate) a user
+      description: Requires full admin and a recently confirmed password. Soft-deactivates; blocked for self and for the last remaining super-admin.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      responses:
+        '204': { description: Deactivated }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '423': { $ref: '#/components/responses/StepUpRequired' }
+
+  /admin/users/{user}/suspend:
+    post:
+      tags: [Admin - Users]
+      summary: Suspend a user
+      description: Requires `core.users.moderate`. Blocked for self. Leaves existing sessions/tokens alone (a soft lock — see `/reactivate`).
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      responses:
+        '200':
+          description: Suspended
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: '#/components/schemas/AdminUser' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /admin/users/{user}/block:
+    post:
+      tags: [Admin - Users]
+      summary: Block a user
+      description: Requires full admin (`manage-users`) — a stronger action than Suspend, so it isn't available to the helpdesk tier. A hard lockout — every active session and token is revoked immediately, not just future sign-ins blocked. Blocked for self.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      responses:
+        '200':
+          description: Blocked
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: '#/components/schemas/AdminUser' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /admin/users/{user}/reactivate:
+    post:
+      tags: [Admin - Users]
+      summary: Reactivate a suspended or blocked user
+      description: Requires `core.users.moderate` — helpdesk can restore access even though it can't perform the stronger Block action itself.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      responses:
+        '200':
+          description: Reactivated
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: '#/components/schemas/AdminUser' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /admin/users/{user}/reset-password:
+    post:
+      tags: [Admin - Users]
+      summary: Send a password reset link to a user
+      description: Requires `core.users.moderate`.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /admin/users/{user}/restore:
+    post:
+      tags: [Admin - Users]
+      summary: Restore a deleted user
+      description: Requires `core.users.delete`. Deleted users are soft-deleted (list them with `GET /admin/users?trashed=only`); restoring returns the account to `active` and is audit-logged as `admin.user.restored`.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      responses:
+        '200':
+          description: Restored user
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: '#/components/schemas/AdminUser' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /admin/users/{user}/password:
+    put:
+      tags: [Admin - Users]
+      summary: Set a user's password directly
+      description: Requires `core.users.set_password` and a recently confirmed admin password. Signs the user out everywhere, notifies them that their password changed, and is audit-logged as `admin.user.password_set` (never the password itself). Can't target your own account, and only a super-admin can set a super-admin's password.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [password, password_confirmation]
+              properties:
+                password: { type: string, format: password }
+                password_confirmation: { type: string, format: password }
+      responses:
+        '204': { description: Password set }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '423': { description: Admin password confirmation required }
+
+  /admin/users/{user}/verify-email:
+    post:
+      tags: [Admin - Users]
+      summary: Mark a user's email as verified
+      description: Requires `core.users.moderate`. Marks the address verified directly — no verification email is sent. A no-op (and not re-audit-logged) if the address is already verified.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      responses:
+        '200':
+          description: Updated user
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: '#/components/schemas/AdminUser' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /admin/users/{user}/sessions/revoke:
+    post:
+      tags: [Admin - Users]
+      summary: Revoke all of a user's sessions and tokens
+      description: Requires `core.users.moderate`.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      responses:
+        '200': { $ref: '#/components/responses/Message' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /admin/users/{user}/two-factor:
+    delete:
+      tags: [Admin - Users]
+      summary: Disable a user's two-factor authentication
+      description: Requires full admin and a recently confirmed password. Blocked for self — use the personal `/auth/two-factor` endpoint instead.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      responses:
+        '204': { description: Disabled }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+        '423': { $ref: '#/components/responses/StepUpRequired' }
+
+  /admin/users/{user}/roles:
+    patch:
+      tags: [Admin - Users]
+      summary: Replace a user's roles
+      description: Requires full admin. Rejects removing the last remaining super-admin.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [roles]
+              properties:
+                roles:
+                  type: array
+                  items: { type: string }
+                  description: The full replacement role list (present, possibly empty).
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: '#/components/schemas/AdminUser' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /admin/users/{user}/elevate:
+    post:
+      tags: [Admin - Users]
+      summary: Grant just-in-time elevated access
+      description: Requires `core.users.elevate`. Temporarily lends the permissions of one chosen role (never `super-admin`, and never more than the grantor holds) for a bounded window without a permanent role change — see the Admin - Elevation tag. Rejected if the target already has full admin authority or an active elevation.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role, reason, minutes]
+              properties:
+                role: { type: string, description: 'Name of the role whose permissions are lent.' }
+                reason: { type: string, maxLength: 255 }
+                minutes: { type: integer, minimum: 1, maximum: 480 }
+      responses:
+        '201':
+          description: Granted
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: '#/components/schemas/ElevatedRole' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  # ------------------------------------------------------- Admin: Dashboard --
+  /admin/dashboard-stats:
+    get:
+      tags: [Dashboard]
+      summary: Get the system overview widgets' data
+      description: |-
+        Requires `core.dashboard.view_overview` — a standalone, delegable permission (config/permissions.php), not implied by `core.users.view` or any other permission. A role only sees these widgets once this permission is explicitly assigned to it.
+
+        `roles_count`, `active_elevations_count`, `audit_events_last_24h`, and `ip_allowlist_count` are each independently gated by their own permission (`core.roles.manage`, `core.elevations.manage`, `core.audit.view`, `core.ip_allowlist.manage`) and are omitted from the response entirely — not just zeroed — for a caller without that specific permission.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: Dashboard overview stats
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      total_users: { type: integer }
+                      by_status:
+                        type: object
+                        additionalProperties: { type: integer }
+                        example: { active: 12, pending_verification: 3, suspended: 1, blocked: 0, deactivated: 0 }
+                      email_verified_percentage: { type: integer, example: 82 }
+                      two_factor_percentage: { type: integer, example: 41 }
+                      signup_trend:
+                        type: array
+                        description: One entry per day for the last 14 days, oldest first, zero-filled.
+                        items:
+                          type: object
+                          properties:
+                            date: { type: string, format: date }
+                            count: { type: integer }
+                      roles_count: { type: integer, description: 'Only present with `core.roles.manage`.' }
+                      active_elevations_count: { type: integer, description: 'Only present with `core.elevations.manage`.' }
+                      audit_events_last_24h: { type: integer, description: 'Only present with `core.audit.view`.' }
+                      ip_allowlist_count: { type: integer, description: 'Only present with `core.ip_allowlist.manage`.' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  # ---------------------------------------------------- Admin: Audit Log --
+  /admin/audit-log:
+    get:
+      tags: [Admin - Audit Log]
+      summary: List/search the audit log
+      description: Requires full admin (`manage-users`). Entries are immutable and never deleted, even after the causer/subject user is removed (name/email are snapshotted).
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - in: query
+          name: event
+          schema: { type: string }
+          description: 'Exact event name, e.g. `admin.user.suspended`.'
+        - in: query
+          name: user_id
+          schema: { type: integer }
+          description: Matches either the causer or the subject.
+        - in: query
+          name: from
+          schema: { type: string, format: date }
+        - in: query
+          name: to
+          schema: { type: string, format: date }
+        - in: query
+          name: per_page
+          schema: { type: integer, maximum: 100, default: 25 }
+      responses:
+        '200':
+          description: Audit log entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/AuditLogEntry' }
+                  meta: { $ref: '#/components/schemas/PaginationMeta' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  # ----------------------------------------------------- Admin: Elevation --
+  /admin/elevations:
+    get:
+      tags: [Admin - Elevation]
+      summary: List elevation grants
+      description: Requires full admin.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - in: query
+          name: active_only
+          schema: { type: boolean }
+        - in: query
+          name: user_id
+          schema: { type: integer }
+        - in: query
+          name: per_page
+          schema: { type: integer, maximum: 100, default: 25 }
+      responses:
+        '200':
+          description: Elevation grants
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/ElevatedRole' }
+                  meta: { $ref: '#/components/schemas/PaginationMeta' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /admin/elevations/{elevation}/revoke:
+    post:
+      tags: [Admin - Elevation]
+      summary: Revoke an elevation grant early
+      description: Requires full admin. Takes effect immediately — the target's next request is re-evaluated live, nothing is cached.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: elevation
+          required: true
+          schema: { type: integer }
+      responses:
+        '204': { description: Revoked }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422':
+          description: Already ended
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ValidationError' }
+
+  # -------------------------------------------------- Admin: IP Allowlist --
+  /admin/ip-allowlist:
+    get:
+      tags: [Admin - IP Allowlist]
+      summary: List allowlist entries
+      description: Requires full admin. An empty list means the admin panel is unrestricted (the default).
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: Entries
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/IpAllowlistEntry' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Admin - IP Allowlist]
+      summary: Add an allowlist entry
+      description: Requires full admin. `super-admin` always bypasses this restriction regardless of its contents, so only a lower-tier role (e.g. the helpdesk role) can ever actually be blocked by it.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [cidr]
+              properties:
+                cidr: { type: string, example: 203.0.113.0/24, description: 'A single IP or a CIDR range, IPv4 or IPv6.' }
+                label: { type: string, maxLength: 255, nullable: true }
+      responses:
+        '201':
+          description: Added
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: '#/components/schemas/IpAllowlistEntry' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /admin/ip-allowlist/{entry}/restore:
+    post:
+      tags: [Admin - IP Allowlist]
+      summary: Restore a removed allowlist entry
+      description: Requires `core.ip_allowlist.manage`. Removed entries are soft-deleted (`GET /admin/ip-allowlist?trashed=only`); audit-logged as `admin.ip_allowlist.restored`.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - { in: path, name: entry, required: true, schema: { type: integer } }
+      responses:
+        '200': { description: Restored entry }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /admin/ip-allowlist/{entry}:
+    delete:
+      tags: [Admin - IP Allowlist]
+      summary: Remove an allowlist entry
+      description: Requires full admin.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: entry
+          required: true
+          schema: { type: integer }
+      responses:
+        '204': { description: Removed }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  # --------------------------------------------------- Admin: Roles/Permissions --
+  /admin/permissions:
+    get:
+      tags: [Admin - Roles & Permissions]
+      summary: List every system permission, grouped by module
+      description: Requires `core.roles.manage`. Read-only — permissions are system-defined (config/permissions.php) and never created through this API, only assigned to a role or a user.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: 'Permissions grouped by module, e.g. `{"Users": {"core.users.view": "View users", ...}, ...}`'
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    additionalProperties:
+                      type: object
+                      additionalProperties: { type: string }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /admin/roles:
+    get:
+      tags: [Admin - Roles & Permissions]
+      summary: List roles with their permissions and user counts
+      description: Requires `core.roles.manage`.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '200':
+          description: Roles
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items: { $ref: '#/components/schemas/Role' }
+        '403': { $ref: '#/components/responses/Forbidden' }
+    post:
+      tags: [Admin - Roles & Permissions]
+      summary: Create a role
+      description: Requires `core.roles.manage`. Can't be named `super-admin` — that role bypasses every permission check via Gate::before.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, maxLength: 255 }
+                permissions:
+                  type: array
+                  items: { type: string }
+                  description: Optional initial permission set.
+      responses:
+        '201':
+          description: Created
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: '#/components/schemas/Role' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /admin/roles/{role}/restore:
+    post:
+      tags: [Admin - Roles & Permissions]
+      summary: Restore a deleted role
+      description: Requires `core.roles.manage`. Deleted roles are soft-deleted (`GET /admin/roles?trashed=only`) — their permission grants and user assignments are kept, and take effect again on restore. Audit-logged as `admin.role.restored`.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - { in: path, name: role, required: true, schema: { type: integer } }
+      responses:
+        '200': { description: Restored role }
+        '403': { $ref: '#/components/responses/Forbidden' }
+
+  /admin/roles/{role}:
+    delete:
+      tags: [Admin - Roles & Permissions]
+      summary: Delete a role
+      description: Requires `core.roles.manage`. Removes it from every user who has it; doesn't touch their other roles or direct permissions. `super-admin` can't be deleted.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: role
+          required: true
+          schema: { type: integer }
+      responses:
+        '204': { description: Deleted }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /admin/roles/{role}/permissions:
+    patch:
+      tags: [Admin - Roles & Permissions]
+      summary: Replace a role's permissions
+      description: Requires `core.roles.manage`.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters:
+        - in: path
+          name: role
+          required: true
+          schema: { type: integer }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [permissions]
+              properties:
+                permissions:
+                  type: array
+                  items: { type: string }
+                  description: The full replacement permission list (present, possibly empty).
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: '#/components/schemas/Role' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  /admin/users/{user}/permissions:
+    patch:
+      tags: [Admin - Roles & Permissions]
+      summary: Replace a user's direct permissions
+      description: Requires `core.roles.manage`. On top of whatever the user's roles already grant — this only manages permissions assigned straight to the user, not inherited ones.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      parameters: [{ $ref: '#/components/parameters/UserId' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [permissions]
+              properties:
+                permissions:
+                  type: array
+                  items: { type: string }
+      responses:
+        '200':
+          description: Updated
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: '#/components/schemas/AdminUser' } } }
+        '403': { $ref: '#/components/responses/Forbidden' }
+        '422': { $ref: '#/components/responses/ValidationError' }
+
+  # --------------------------------------------------- Terms of Service --
+  /terms/accept:
+    post:
+      tags: [Terms of Service]
+      summary: Accept the current Terms of Service version
+      description: Records `terms_accepted_at`/`terms_version` for the authenticated user. Neither self-registration nor admin-created accounts are pre-stamped as accepted (Section 2 — one implementation either way) — every user accepts through this same endpoint, whether for the first time or after a version bump.
+      security: [{ sanctumSession: [] }, { bearerAuth: [] }]
+      responses:
+        '204': { description: Accepted }
+
+components:
+  securitySchemes:
+    sanctumSession:
+      type: apiKey
+      in: cookie
+      name: laravel_session
+      description: |
+        Sanctum SPA (session-cookie) auth for same-origin browser clients.
+        Requires a prior `GET /sanctum/csrf-cookie` call and an
+        `X-XSRF-TOKEN` header (from the `XSRF-TOKEN` cookie) on every
+        state-changing request. Only recognized when the request's
+        `Referer` matches a configured stateful domain.
+    bearerAuth:
+      type: http
+      scheme: bearer
+      description: Personal access token returned by `/auth/login` or `/auth/register` for non-stateful (e.g. Flutter) clients.
+
+  parameters:
+    UserId:
+      in: path
+      name: user
+      required: true
+      schema: { type: integer }
+
+  responses:
+    Message:
+      description: Generic message
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Message' }
+    Unauthorized:
+      description: Not authenticated
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Message' }
+    Forbidden:
+      description: Authenticated, but not authorized for this action
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Message' }
+    NotFound:
+      description: Not found
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Message' }
+    ValidationError:
+      description: Validation failed
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/ValidationError' }
+    StepUpRequired:
+      description: Needs a recently confirmed password — call `POST /auth/confirm-password` first
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Message' }
+    AuthSuccess:
+      description: Signed in
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/AuthSuccessBody' }
+    AdminUserList:
+      description: Paginated users
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data:
+                type: array
+                items: { $ref: '#/components/schemas/AdminUser' }
+              meta: { $ref: '#/components/schemas/PaginationMeta' }
+    BulkActionResult:
+      description: Per-id outcome of a bulk action
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              data: { $ref: '#/components/schemas/BulkActionResult' }
+
+  schemas:
+    Message:
+      type: object
+      properties:
+        message: { type: string }
+
+    ValidationError:
+      type: object
+      properties:
+        message: { type: string }
+        errors:
+          type: object
+          additionalProperties:
+            type: array
+            items: { type: string }
+
+    AuthSuccessBody:
+      type: object
+      properties:
+        data: { $ref: '#/components/schemas/User' }
+        token:
+          type: string
+          description: Present only for non-stateful (bearer-token) clients.
+
+    User:
+      type: object
+      description: The authenticated user's own view of themselves — returned by every "who am I"/login/profile endpoint.
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        email: { type: string, format: email }
+        phone: { type: string, nullable: true }
+        job_title: { type: string, nullable: true }
+        bio: { type: string, nullable: true }
+        avatar_url: { type: string, nullable: true }
+        status: { type: string, enum: [pending_verification, active, suspended, blocked, deactivated] }
+        email_verified_at: { type: string, format: date-time, nullable: true }
+        two_factor_enabled: { type: boolean }
+        is_super_admin: { type: boolean }
+        can_manage_settings: { type: boolean }
+        can_manage_users: { type: boolean }
+        can_view_users: { type: boolean }
+        can_moderate_users: { type: boolean }
+        can_manage_roles: { type: boolean }
+        needs_terms_acceptance: { type: boolean, description: 'True when compliance.terms_version is configured and this user hasn''t accepted it — see the Terms of Service tag.' }
+
+    AdminUser:
+      type: object
+      description: An admin's view of someone else's account — includes lifecycle fields a personal `User` doesn't need to expose to itself.
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        email: { type: string, format: email }
+        phone: { type: string, nullable: true }
+        job_title: { type: string, nullable: true }
+        avatar_url: { type: string, nullable: true }
+        status: { type: string, enum: [pending_verification, active, suspended, blocked, deactivated] }
+        email_verified_at: { type: string, format: date-time, nullable: true }
+        two_factor_enabled: { type: boolean }
+        roles:
+          type: array
+          items: { type: string }
+        permissions:
+          type: array
+          items: { type: string }
+          description: Direct grants only — permissions inherited via a role aren't repeated here.
+        created_at: { type: string, format: date-time }
+
+    Role:
+      type: object
+      properties:
+        id: { type: integer }
+        name: { type: string }
+        permissions:
+          type: array
+          items: { type: string }
+        users_count: { type: integer, nullable: true }
+        is_protected: { type: boolean, description: 'True for `super-admin` — it bypasses every permission check (Gate::before) and can''t be deleted.' }
+
+    BulkUserIdsRequest:
+      type: object
+      required: [user_ids]
+      properties:
+        user_ids:
+          type: array
+          items: { type: integer }
+          minItems: 1
+
+    BulkActionResult:
+      type: object
+      properties:
+        succeeded:
+          type: array
+          items: { type: integer }
+        failed:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: integer }
+              reason: { type: string }
+
+    AuditLogEntry:
+      type: object
+      properties:
+        id: { type: integer }
+        event: { type: string, example: admin.user.suspended }
+        causer:
+          type: object
+          nullable: true
+          properties:
+            id: { type: integer }
+            name: { type: string }
+            email: { type: string }
+        subject:
+          type: object
+          nullable: true
+          properties:
+            type: { type: string }
+            id: { type: integer }
+            label: { type: string }
+        properties:
+          type: object
+          nullable: true
+          additionalProperties: true
+        ip_address: { type: string, nullable: true }
+        created_at: { type: string, format: date-time }
+
+    ElevatedRole:
+      type: object
+      properties:
+        id: { type: integer }
+        user_id: { type: integer }
+        user_name: { type: string }
+        user_email: { type: string }
+        granted_by_id: { type: integer }
+        granted_by_name: { type: string }
+        role: { type: string, nullable: true }
+        reason: { type: string }
+        expires_at: { type: string, format: date-time }
+        ended_at: { type: string, format: date-time, nullable: true }
+        is_active: { type: boolean }
+        created_at: { type: string, format: date-time }
+
+    IpAllowlistEntry:
+      type: object
+      properties:
+        id: { type: integer }
+        cidr: { type: string }
+        label: { type: string, nullable: true }
+        created_by_name: { type: string }
+        created_at: { type: string, format: date-time }
+
+    Notification:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        type:
+          type: string
+          description: 'The notification class basename, e.g. `PasswordChanged`.'
+        subject: { type: string, nullable: true }
+        lines:
+          type: array
+          items: { type: string }
+          description: 'The mail message''s intro/outro lines, for display outside of email.'
+        action_text: { type: string, nullable: true }
+        action_url: { type: string, nullable: true }
+        level: { type: string, enum: [info, success, error] }
+        read_at: { type: string, format: date-time, nullable: true }
+        created_at: { type: string, format: date-time }
+
+    Session:
+      type: object
+      properties:
+        id:
+          type: string
+          description: 'Composite id, e.g. `web:abc123` or `token:42`.'
+        type: { type: string, enum: [web, token] }
+        device: { type: string }
+        ip_address: { type: string, nullable: true, description: Null for token-type entries. }
+        last_active_at: { type: string, format: date-time }
+        is_current: { type: boolean }
+
+    SocialAccount:
+      type: object
+      properties:
+        id: { type: integer }
+        provider: { type: string, example: google }
+        created_at: { type: string, format: date-time }
+
+    PublicSettings:
+      type: object
+      properties:
+        logo_url: { type: string, nullable: true }
+        logo_dark_url: { type: string, nullable: true }
+        favicon_url: { type: string, nullable: true }
+        recaptcha_site_key: { type: string, nullable: true }
+
+    SettingDefinition:
+      type: object
+      properties:
+        label: { type: string }
+        type: { type: string, enum: [text, number, email, password, file, boolean] }
+        secret: { type: boolean }
+        value: { type: string, nullable: true, description: Always null when `secret` is true. }
+        has_value: { type: boolean }
+
+    SystemSettings:
+      type: object
+      description: 'Keyed by group (branding/mail/google/github/recaptcha/compliance), then by full dotted setting key (e.g. `mail.host`).'
+      additionalProperties:
+        type: object
+        additionalProperties:
+          $ref: '#/components/schemas/SettingDefinition'
+
+    RoleLayoutMap:
+      type: object
+      description: Keyed by role name.
+      additionalProperties: { type: string, enum: [sideblock, main-layout] }
+
+    PaginationMeta:
+      type: object
+      properties:
+        current_page: { type: integer }
+        last_page: { type: integer }
+        total: { type: integer }
+
+    PasskeyCredentialAssertion:
+      type: object
+      required: [credential]
+      properties:
+        remember: { type: boolean }
+        credential:
+          type: object
+          required: [id, rawId, type, response]
+          properties:
+            id: { type: string }
+            rawId: { type: string }
+            type: { type: string, enum: [public-key] }
+            response: { type: object, description: WebAuthn authenticator assertion response. }

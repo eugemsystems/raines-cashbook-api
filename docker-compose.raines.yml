@@ -1,0 +1,49 @@
+# Included by ../docker-compose.yml (project `raines-local`) together with docker-compose.yml + docker-compose.override.yml.
+# Replaces docker-compose.traefik.yml: routes through the shared Traefik using *.raines.local hosts, which the
+# existing wildcard cert (raines.local+3) already covers (a wildcard matches ONE label, hence `apicashbook`, not `api.cashbook`).
+#   https://apicashbook.raines.local    Laravel API + admin  (web:8080)
+#   https://cashbookvite.raines.local   Vite dev server for the admin (assets / HMR)
+# The customer site (https://cashbook.raines.local) is defined in ../docker-compose.yml.
+services:
+  web:
+    networks:
+      default: {}
+      local-net:
+        aliases: [cashbook-api]
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=local-net"
+      - "traefik.http.routers.cashbook-api.rule=Host(`apicashbook.raines.local`)"
+      - "traefik.http.routers.cashbook-api.entrypoints=web,websecure"
+      - "traefik.http.routers.cashbook-api.tls=true"
+      - "traefik.http.services.cashbook-api.loadbalancer.server.port=8080"
+
+  # The queue worker tells the Raines shop what the accountant decided, so it must reach it on the shared network.
+  worker:
+    networks: [default, local-net]
+
+  vite:
+    networks: [default, local-net]
+    environment:
+      VITE_PUBLIC_ORIGIN: https://cashbookvite.raines.local
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=local-net"
+      - "traefik.http.routers.cashbook-vite.rule=Host(`cashbookvite.raines.local`)"
+      - "traefik.http.routers.cashbook-vite.entrypoints=web,websecure"
+      - "traefik.http.routers.cashbook-vite.tls=true"
+      - "traefik.http.services.cashbook-vite.loadbalancer.server.port=${VITE_PORT:-5183}"
+
+# Pin the volume names so the data from the old standalone `cashbook` project is reused.
+volumes:
+  pgdata: { name: cashbook_pgdata }
+  storage: { name: cashbook_storage }
+  redisdata: { name: cashbook_redisdata }
+  garagemeta: { name: cashbook_garagemeta }
+  garagedata: { name: cashbook_garagedata }
+  vendor: { name: cashbook_vendor }
+  node_modules: { name: cashbook_node_modules }
+
+networks:
+  local-net:
+    external: true

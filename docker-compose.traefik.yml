@@ -1,0 +1,81 @@
+# Routes the cashbook stack through the shared local Traefik (../local-infra, container traefik-local).
+# Hosts (all -> 127.0.0.2 in the hosts file; certs: mkcert cashbook.local + *.cashbook.local in local-infra):
+#   (customer site cashbook.local lives in ../cashbook-front)
+#   https://api.cashbook.local      Laravel API + admin
+#   https://mail.cashbook.local     Mailpit        https://adminer.cashbook.local   Adminer
+#   https://redis.cashbook.local    Redis UI       https://garage.cashbook.local    Garage UI
+#   https://vite.cashbook.local     Vite dev server (assets / HMR for the admin)
+# Usage: docker compose --env-file .env.docker -f docker-compose.yml -f docker-compose.override.yml -f docker-compose.traefik.yml up -d
+x-edge: &edge
+  networks: [default, local-net]
+
+services:
+  web:
+    networks:
+      default: {}
+      local-net:
+        aliases: [cashbook-api]
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=local-net"
+      - "traefik.http.routers.cashbook-api.rule=Host(`api.cashbook.local`)"
+      - "traefik.http.routers.cashbook-api.entrypoints=web,websecure"
+      - "traefik.http.routers.cashbook-api.tls=true"
+      - "traefik.http.services.cashbook-api.loadbalancer.server.port=8080"
+
+  mailpit:
+    <<: *edge
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=local-net"
+      - "traefik.http.routers.cashbook-mail.rule=Host(`mail.cashbook.local`)"
+      - "traefik.http.routers.cashbook-mail.entrypoints=web,websecure"
+      - "traefik.http.routers.cashbook-mail.tls=true"
+      - "traefik.http.services.cashbook-mail.loadbalancer.server.port=8025"
+
+  adminer:
+    <<: *edge
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=local-net"
+      - "traefik.http.routers.cashbook-adminer.rule=Host(`adminer.cashbook.local`)"
+      - "traefik.http.routers.cashbook-adminer.entrypoints=web,websecure"
+      - "traefik.http.routers.cashbook-adminer.tls=true"
+      - "traefik.http.services.cashbook-adminer.loadbalancer.server.port=8080"
+
+  redis-ui:
+    <<: *edge
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=local-net"
+      - "traefik.http.routers.cashbook-redis.rule=Host(`redis.cashbook.local`)"
+      - "traefik.http.routers.cashbook-redis.entrypoints=web,websecure"
+      - "traefik.http.routers.cashbook-redis.tls=true"
+      - "traefik.http.services.cashbook-redis.loadbalancer.server.port=8081"
+
+  garage-ui:
+    <<: *edge
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=local-net"
+      - "traefik.http.routers.cashbook-garage.rule=Host(`garage.cashbook.local`)"
+      - "traefik.http.routers.cashbook-garage.entrypoints=web,websecure"
+      - "traefik.http.routers.cashbook-garage.tls=true"
+      - "traefik.http.services.cashbook-garage.loadbalancer.server.port=3909"
+
+  # Vite stays plain http inside; Traefik terminates TLS so the https admin page can load it (no mixed content).
+  vite:
+    <<: *edge
+    environment:
+      VITE_PUBLIC_ORIGIN: https://vite.cashbook.local
+    labels:
+      - "traefik.enable=true"
+      - "traefik.docker.network=local-net"
+      - "traefik.http.routers.cashbook-vite.rule=Host(`vite.cashbook.local`)"
+      - "traefik.http.routers.cashbook-vite.entrypoints=web,websecure"
+      - "traefik.http.routers.cashbook-vite.tls=true"
+      - "traefik.http.services.cashbook-vite.loadbalancer.server.port=${VITE_PORT:-5183}"
+
+networks:
+  local-net:
+    external: true

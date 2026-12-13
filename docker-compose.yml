@@ -1,0 +1,191 @@
+# Production-like: docker compose -f docker-compose.yml up -d --build
+# Dev: plain `docker compose up` also loads docker-compose.override.yml.
+# Settings come from .env.docker (cp .env.docker.example .env.docker); run with: docker compose --env-file .env.docker up -d --build
+name: cashbook
+
+x-app: &app
+  image: cashbook-app:${APP_TAG:-latest}
+  build:
+    context: .
+    dockerfile: docker/php/Dockerfile
+    target: production
+  env_file: .env.docker
+  environment: &app-env
+    APP_KEY: ${APP_KEY:?set APP_KEY in .env (php artisan key:generate --show)}
+    DB_CONNECTION: pgsql
+    DB_HOST: db
+    DB_PORT: "5432"
+    DB_DATABASE: ${DB_DATABASE:-cashbook}
+    DB_USERNAME: ${DB_USERNAME:-cashbook}
+    DB_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+    QUEUE_CONNECTION: ${QUEUE_CONNECTION:-redis}
+    CACHE_STORE: ${CACHE_STORE:-redis}
+    SESSION_DRIVER: ${SESSION_DRIVER:-redis}
+    FILESYSTEM_DISK: ${FILESYSTEM_DISK:-s3}
+    REDIS_CLIENT: phpredis
+    REDIS_HOST: redis
+    REDIS_PORT: "6379"
+    REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    MAIL_MAILER: ${MAIL_MAILER:-smtp}
+    MAIL_HOST: ${MAIL_HOST:-mailpit}
+    MAIL_PORT: ${MAIL_PORT:-1025}
+    AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+    AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+    AWS_DEFAULT_REGION: ${AWS_DEFAULT_REGION:-garage}
+    AWS_BUCKET: ${AWS_BUCKET:-cashbook}
+    AWS_ENDPOINT: ${AWS_ENDPOINT:-http://garage:3900}
+    AWS_USE_PATH_STYLE_ENDPOINT: "true"
+    TRUST_PROXIES: ${TRUST_PROXIES:-}
+  restart: unless-stopped
+  volumes:
+    - storage:/var/www/html/storage
+  depends_on:
+    db:
+      condition: service_healthy
+    redis:
+      condition: service_healthy
+
+services:
+  app:
+    <<: *app
+    environment:
+      <<: *app-env
+      RUN_MIGRATIONS: ${RUN_MIGRATIONS:-false}   # only this service migrates
+    healthcheck:
+      test: ["CMD-SHELL", "php -r 'exit(@fsockopen(\"127.0.0.1\",9000)?0:1);'"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+      start_period: 60s
+
+  web:
+    image: cashbook-web:${APP_TAG:-latest}
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+      target: web
+    restart: unless-stopped
+    ports:
+      - "${WEB_PORT:-8090}:8080"
+    volumes:
+      - storage:/var/www/html/storage:ro
+    depends_on:
+      app:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:8080/up >/dev/null || exit 1"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+
+  # Queue workers (Redis) + scheduler loop, both under supervisord.
+  worker:
+    <<: *app
+    command: ["supervisord", "-c", "/etc/supervisor/supervisord.conf"]
+    environment:
+      <<: *app-env
+      RUN_MIGRATIONS: "false"
+    stop_grace_period: 120s
+    healthcheck:
+      test: ["CMD-SHELL", "pgrep -f 'artisan queue:work' >/dev/null && pgrep -f 'artisan schedule:work' >/dev/null"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 30s
+    depends_on:
+      app:
+        condition: service_healthy
+
+  db:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    command: ["postgres", "-c", "max_locks_per_transaction=512"]
+    environment:
+      POSTGRES_DB: ${DB_DATABASE:-cashbook}
+      POSTGRES_USER: ${DB_USERNAME:-cashbook}
+      POSTGRES_PASSWORD: ${DB_PASSWORD:?set DB_PASSWORD in .env}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 15s
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    command: ["sh", "-c", "exec redis-server --requirepass \"$$REDIS_PASSWORD\" --appendonly yes"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:-}
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" --no-auth-warning ping | grep -q PONG"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # Garage: S3-compatible storage (attachments, imports, exports, inbox files).
+  garage:
+    image: dxflrs/garage:v2.3.0
+    restart: unless-stopped
+    environment:
+      GARAGE_RPC_SECRET: ${GARAGE_RPC_SECRET:?set GARAGE_RPC_SECRET in .env (openssl rand -hex 32)}
+      GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN:?set GARAGE_ADMIN_TOKEN in .env}
+    volumes:
+      - ./docker/garage/garage.toml:/etc/garage.toml:ro
+      - garagemeta:/var/lib/garage/meta
+      - garagedata:/var/lib/garage/data
+    healthcheck:
+      test: ["CMD", "/garage", "status"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 10s
+
+  garage-setup:
+    build:
+      context: docker/garage
+      dockerfile: Dockerfile.setup
+    restart: "no"
+    network_mode: "service:garage"
+    depends_on:
+      garage:
+        condition: service_healthy
+    environment:
+      GARAGE_RPC_SECRET: ${GARAGE_RPC_SECRET}
+      GARAGE_ADMIN_TOKEN: ${GARAGE_ADMIN_TOKEN}
+      GARAGE_BUCKET: ${AWS_BUCKET:-cashbook}
+      GARAGE_KEY_NAME: ${GARAGE_KEY_NAME:-cashbook}
+      GARAGE_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:?set AWS_ACCESS_KEY_ID (GK + 24 hex)}
+      GARAGE_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:?set AWS_SECRET_ACCESS_KEY (64 hex)}
+      GARAGE_CAPACITY: ${GARAGE_CAPACITY:-10G}
+    volumes:
+      - ./docker/garage/garage.toml:/etc/garage.toml:ro
+      - ./docker/garage/setup.sh:/setup.sh:ro
+      - garagemeta:/var/lib/garage/meta
+    entrypoint: ["/bin/sh", "/setup.sh"]
+
+  garage-ui:
+    image: khairul169/garage-webui:latest
+    restart: unless-stopped
+    environment:
+      API_BASE_URL: http://garage:3903
+      S3_ENDPOINT_URL: http://garage:3900
+      S3_REGION: garage
+      API_ADMIN_KEY: ${GARAGE_ADMIN_TOKEN}
+      CONFIG_PATH: /etc/garage.toml
+    volumes:
+      - ./docker/garage/garage.toml:/etc/garage.toml:ro
+    depends_on:
+      garage:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  storage:
+  redisdata:
+  garagemeta:
+  garagedata:

@@ -1,0 +1,111 @@
+# Auto-loaded in dev. Production: docker compose -f docker-compose.yml ...
+x-dev-app: &dev-app
+  build:
+    target: dev
+    args:
+      UID: ${UID:-1000}
+      GID: ${GID:-1000}
+  image: cashbook-app:dev
+  volumes:
+    - .:/var/www/html
+    - vendor:/var/www/html/vendor
+    - ./docker/php/perf-dev.ini:/usr/local/etc/php/conf.d/zz-perf.ini:ro
+  # Windows bind mounts ignore UID/GID; dev only.
+  user: root
+
+services:
+  app:
+    <<: *dev-app
+    environment:
+      RUN_MIGRATIONS: ${RUN_MIGRATIONS:-true}
+      APP_ENV: local
+      APP_DEBUG: "true"
+
+  web:
+    volumes:
+      - ./public:/var/www/html/public:ro
+      - storage:/var/www/html/storage:ro
+
+  worker:
+    <<: *dev-app
+    environment:
+      APP_ENV: local
+
+  db:
+    ports:
+      - "${DB_FORWARD_PORT:-5439}:5432"
+
+  redis:
+    ports:
+      - "${REDIS_FORWARD_PORT:-6389}:6379"
+
+  garage:
+    ports:
+      - "127.0.0.1:${GARAGE_S3_PORT:-3910}:3900"
+
+  garage-ui:
+    ports:
+      - "${GARAGE_UI_PORT:-3919}:3909"
+
+  adminer:
+    image: adminer:latest
+    restart: unless-stopped
+    environment:
+      ADMINER_DEFAULT_SERVER: db
+      ADMINER_DESIGN: pepa-linha
+    ports:
+      - "${ADMINER_PORT:-8091}:8080"
+    depends_on:
+      db:
+        condition: service_healthy
+
+  redis-ui:
+    image: rediscommander/redis-commander:latest
+    restart: unless-stopped
+    environment:
+      REDIS_HOSTS: local:redis:6379:0:${REDIS_PASSWORD:-}
+    ports:
+      - "${REDIS_UI_PORT:-8093}:8081"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  mailpit:
+    image: axllent/mailpit
+    restart: unless-stopped
+    ports:
+      - "${MAILPIT_PORT:-8035}:8025"
+    healthcheck:
+      test: ["CMD", "/mailpit", "readyz"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+
+  # Admin (Inertia) Vite dev server with HMR; image has PHP because Wayfinder runs artisan.
+  vite:
+    build:
+      context: .
+      dockerfile: docker/php/Dockerfile
+      target: vite
+    image: cashbook-vite:dev
+    working_dir: /var/www/html
+    restart: unless-stopped
+    depends_on:
+      app:
+        condition: service_healthy
+    environment:
+      MODULE_NOTES_DEFAULT_ENABLED: "true"
+      MODULE_TODOS_DEFAULT_ENABLED: "true"
+      # Windows bind mounts send no file events; poll so edits show up without a restart.
+      VITE_USE_POLLING: "true"
+    command: sh -c "{ [ -f vendor/autoload.php ] || composer install --no-interaction; } && { [ node_modules/.package-lock.json -nt package-lock.json ] || npm ci; } && npm run dev -- --host 0.0.0.0 --port ${VITE_PORT:-5183}"
+    volumes:
+      - .:/var/www/html
+      - vendor:/var/www/html/vendor
+      - node_modules:/var/www/html/node_modules
+    ports:
+      - "${VITE_PORT:-5183}:${VITE_PORT:-5183}"
+
+volumes:
+  vendor:
+  node_modules:

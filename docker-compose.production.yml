@@ -1,0 +1,27 @@
+# Production on the Raines server (/raines/cashbook-api). Used together with docker-compose.yml:
+#   COMPOSE_FILE=docker-compose.yml:docker-compose.production.yml and COMPOSE_PATH_SEPARATOR=: in .env.docker,
+#   then:  docker compose --env-file .env.docker up -d --build
+# Needs Docker Compose 2.24 or newer (`docker compose version`) for the `!reset` lines.
+#
+# What it changes from the base file:
+#   - web joins the shared `nginx-proxy` network as `cashbook-web` (nginx-proxy forwards apicashbook.raines.africa to it,
+#     and the Raines shop sends payment reports to http://cashbook-web:8080).
+#   - web no longer publishes a port on the host, so the API is reachable only through nginx-proxy over HTTPS.
+#   - the Garage web UI is not started (it is an admin tool; start it by hand with `--profile tools` if you need it).
+# app, worker, db, redis and garage stay on this project's own private network, so they cannot clash with the
+# `redis` and `postgresql` services of the Raines stack.
+services:
+  web:
+    container_name: cashbook-web
+    ports: !reset []
+    networks:
+      default: {}
+      nginx-proxy:
+        aliases: [cashbook-web]
+
+  garage-ui:
+    profiles: ["tools"]
+
+networks:
+  nginx-proxy:
+    external: true
