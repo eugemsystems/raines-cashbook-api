@@ -92,14 +92,18 @@ docker compose --env-file .env.docker up -d --build
 docker compose --env-file .env.docker ps          # wait until app, web, worker, db, redis, garage are healthy
 ```
 
+> **Every `docker compose` command for the API needs `--env-file .env.docker`.** Plain `docker compose` reads only a file
+> called `.env`, so without the flag it stops with "required variable DB_PASSWORD is missing a value".
+> To avoid typing it each time: `export COMPOSE_ENV_FILES=.env.docker` (valid for the current terminal session).
+
 `RUN_MIGRATIONS=true` makes the `app` container migrate the database on start. Then add the permissions and roles
 **one seeder at a time**:
 
 ```bash
-docker compose exec app php artisan db:seed --class=PermissionSeeder --force
-docker compose exec app php artisan db:seed --class=RoleSeeder --force
-docker compose exec app php artisan db:seed --class=BusinessTaxonomySeeder --force
-docker compose exec -it app php artisan make:super-admin
+docker compose --env-file .env.docker exec app php artisan db:seed --class=PermissionSeeder --force
+docker compose --env-file .env.docker exec app php artisan db:seed --class=RoleSeeder --force
+docker compose --env-file .env.docker exec app php artisan db:seed --class=BusinessTaxonomySeeder --force
+docker compose --env-file .env.docker exec -it app php artisan make:super-admin
 ```
 
 > **Do NOT run plain `php artisan db:seed`.** `DatabaseSeeder` creates a super admin with a fixed email and a
