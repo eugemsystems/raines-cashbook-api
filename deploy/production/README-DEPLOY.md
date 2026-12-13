@@ -26,25 +26,52 @@ Nothing is published on the host except what `nginx-proxy` already publishes (80
 Add two `A` records pointing at `67.222.137.10`: `cashbook.raines.africa` and `apicashbook.raines.africa`.
 If they go through Cloudflare, set them to "DNS only" until the certificate is issued.
 
-## 1. Copy the code to the server
+## 1. Get the code on the server (git)
 
-The two projects have no git commits yet, so copy them from your PC (Git Bash, from the `raines` folder). This skips
-vendor, node_modules and any local `.env` files:
+The code is in two GitHub repositories (branch `main`):
 
-```bash
-cd /c/Users/eugem/Documents/GithubRainesProjects/raines
-for p in raines-cashbook-api raines-cashbook-react; do
-  tar --exclude=vendor --exclude=node_modules --exclude=.next --exclude=.git --exclude=.env --exclude=.env.docker \
-      --exclude='storage/logs/*' --exclude='storage/framework/*' -czf - $p \
-    | ssh tchisango@67.222.137.10 "cd /raines && tar xzf -"
-done
-```
-
-On the server rename the folders (or keep the names and adjust the commands below):
+| Folder on the server | Repository |
+|---|---|
+| `/raines/cashbook-api` | `git@github.com:eugemsystems/raines-cashbook-api.git` |
+| `/raines/cashbook-react` | `git@github.com:eugemsystems/raines-cashbook.git` |
 
 ```bash
-cd /raines && mv raines-cashbook-api cashbook-api && mv raines-cashbook-react cashbook-react
+cd /raines
+git clone git@github.com:eugemsystems/raines-cashbook-api.git cashbook-api
+git clone git@github.com:eugemsystems/raines-cashbook.git cashbook-react
 ```
+
+If `git clone` says `Permission denied (publickey)`, the server has no key GitHub accepts yet. Add one as a read-only
+**deploy key** on each repository (GitHub > repository > Settings > Deploy keys):
+
+```bash
+ssh-keygen -t ed25519 -f ~/.ssh/cashbook_deploy -N "" -C "raines-server-cashbook"
+cat ~/.ssh/cashbook_deploy.pub        # paste this into the deploy key of BOTH repositories
+```
+
+GitHub does not allow the same deploy key on two repositories. If it refuses, make a second key
+(`~/.ssh/cashbook_react_deploy`) and give each repository its own, then tell ssh which key to use for which name by
+adding this to `~/.ssh/config`:
+
+```
+Host github-cashbook-api
+  HostName github.com
+  User git
+  IdentityFile ~/.ssh/cashbook_deploy
+  IdentitiesOnly yes
+
+Host github-cashbook-react
+  HostName github.com
+  User git
+  IdentityFile ~/.ssh/cashbook_react_deploy
+  IdentitiesOnly yes
+```
+
+and clone with `git@github-cashbook-api:eugemsystems/raines-cashbook-api.git` and
+`git@github-cashbook-react:eugemsystems/raines-cashbook.git`. (If this account's own key is already on the server and has
+access to both repositories, none of this is needed.)
+
+Local files such as `.env.docker` are not in git (they are in `.gitignore`), so a `git pull` never overwrites them.
 
 ## 2. Configure the API
 
@@ -122,7 +149,8 @@ Renewal later: `cd /proxy-nginx && docker compose run --rm certbot renew && dock
 
 ## 7. Connect the shop (Raines)
 
-First deploy the new shop code the way you normally do (it is local work that is not committed yet), then:
+First pull the new shop code on the server (it is on `main` of `git@github.com:eugemsystems/raines-laravel-api.git`, commit `8fc4da1`)
+and rebuild or restart the shop the way you normally do, then:
 
 ```bash
 # BACK UP FIRST. The migrations are additive, but one of them also inserts an order status ("Partially") and
@@ -173,6 +201,9 @@ Then take one real order: record a payment in the shop, and it should appear in 
   server already reports swap use at 51%, so watch `docker stats` for the first days.
 - **Backups:** the cashbook data is in the Docker volumes `cashbook_pgdata` and `cashbook_storage`/`cashbook_garagedata`.
   Back them up (for example `docker exec cashbook-db-1 pg_dump -U cashbook cashbook | gzip > ...`).
-- **Updating later:** copy the new code, then `docker compose --env-file .env.docker up -d --build` in `cashbook-api`
+- **Updating later:** pull the new code, then rebuild. In `/raines/cashbook-api`:
+  `git pull && docker compose --env-file .env.docker up -d --build`. In `/raines/cashbook-react`:
+  `git pull && docker compose -f docker-compose.production.yml up -d --build`. Keep `RUN_MIGRATIONS=true` in
+  `.env.docker` so new migrations run on start.
   and `docker compose -f docker-compose.production.yml up -d --build` in `cashbook-react`.
 - **The old Raines cashbook** is hidden from the admin menu but still in the shop; it can be removed later.
