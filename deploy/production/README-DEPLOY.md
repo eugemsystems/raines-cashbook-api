@@ -94,7 +94,8 @@ docker compose --env-file .env.docker ps          # wait until app, web, worker,
 
 > **Every `docker compose` command for the API needs `--env-file .env.docker`.** Plain `docker compose` reads only a file
 > called `.env`, so without the flag it stops with "required variable DB_PASSWORD is missing a value".
-> To avoid typing it each time: `export COMPOSE_ENV_FILES=.env.docker` (valid for the current terminal session).
+> Use it only in `/raines/cashbook-api`: the site folder (`/raines/cashbook-react`) has no `.env.docker`. Do not `export`
+> `COMPOSE_ENV_FILES`; it stays set in the terminal and breaks the site's compose commands.
 
 `RUN_MIGRATIONS=true` makes the `app` container migrate the database on start. Then add the permissions and roles
 **one seeder at a time**:
