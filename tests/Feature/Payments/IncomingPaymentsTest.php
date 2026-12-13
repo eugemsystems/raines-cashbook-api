@@ -95,6 +95,38 @@ it('posts nothing until an accountant approves it into a chosen cashbook', funct
     $this->postJson("/api/v1/businesses/{$business->ulid}/incoming-payments/{$p->ulid}/approve", ['book_id' => $book->ulid])->assertStatus(422);
 });
 
+it('posts a shop payment under Sales with the payment method of the order, and lets the accountant choose others', function () {
+    [$owner, $business, $book] = ipSetup();
+    Sanctum::actingAs($owner);
+    $url = fn ($p) => "/api/v1/businesses/{$business->ulid}/incoming-payments/{$p->ulid}/approve";
+
+    ipSend($this, ipEvent(['id' => 'm-1', 'order' => ['number' => 'RN-M1'], 'payment' => ['method' => 'bank_transfer']]))->assertCreated();
+    ipSend($this, ipEvent(['id' => 'm-2', 'order' => ['number' => 'RN-M2'], 'payment' => ['method' => 'cod']]))->assertCreated();
+    ipSend($this, ipEvent(['id' => 'm-3', 'order' => ['number' => 'RN-M3'], 'payment' => ['method' => 'pesepay']]))->assertCreated();
+    ipSend($this, ipEvent(['id' => 'm-4', 'order' => ['number' => 'RN-M4'], 'payment' => ['method' => 'ecocash']]))->assertCreated();
+
+    foreach (['m-1', 'm-2', 'm-3', 'm-4'] as $id) {
+        $this->postJson($url(IncomingPayment::where('external_id', $id)->firstOrFail()), ['book_id' => $book->ulid])->assertOk();
+    }
+
+    $entry = fn (string $id) => Entry::findOrFail(IncomingPayment::where('external_id', $id)->value('entry_id'));
+    $name = fn (Entry $e) => [$e->category?->name, $e->paymentMode?->name];
+
+    expect($name($entry('m-1')))->toBe(['Sales', 'Bank'])
+        ->and($name($entry('m-2')))->toBe(['Sales', 'Cash'])
+        ->and($name($entry('m-3')))->toBe(['Sales', 'Mobile wallet'])
+        ->and($name($entry('m-4')))->toBe(['Sales', 'EcoCash']);
+    // One "Sales" and one "Mobile wallet" for the business, however many payments.
+    expect(\App\Models\Category::query()->forBusiness($business)->whereRaw("lower(name) = 'sales'")->count())->toBe(1);
+
+    // An accountant's own choice wins.
+    ipSend($this, ipEvent(['id' => 'm-5', 'order' => ['number' => 'RN-M5'], 'payment' => ['method' => 'cod']]))->assertCreated();
+    $other = \App\Models\Category::query()->forBusiness($business)->where('name', 'Services income')->firstOrFail();
+    $card = \App\Models\PaymentMode::query()->forBusiness($business)->where('name', 'Card')->firstOrFail();
+    $this->postJson($url(IncomingPayment::where('external_id', 'm-5')->firstOrFail()), ['book_id' => $book->ulid, 'category_id' => $other->ulid, 'payment_mode_id' => $card->ulid])->assertOk();
+    expect($name($entry('m-5')))->toBe(['Services income', 'Card']);
+});
+
 it('makes the accountant write what they found before approving a flagged payment', function () {
     [$owner, $business, $book] = ipSetup();
     ipSend($this, ipEvent(['payment' => ['amount' => 10]]))->assertCreated();

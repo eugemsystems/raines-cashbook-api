@@ -6,7 +6,9 @@ use App\Exceptions\BusinessRuleException;
 use App\Models\Book;
 use App\Models\Business;
 use App\Models\IncomingPayment;
+use App\Models\Category;
 use App\Models\MoneyAccount;
+use App\Models\PaymentMode;
 use App\Models\User;
 use App\Services\AuditLogService;
 use App\Services\Cashbooks\EntryService;
@@ -267,7 +269,11 @@ class IncomingPaymentService
 
         return DB::transaction(function () use ($business, $actor, $p, $book, $account, $over, $ip, $wasRejected, $previous): IncomingPayment {
             $data = ['type' => $p->direction, 'amount' => (string) $p->amount, 'entry_at' => ($p->occurred_at ?? now())->toDateTimeString(), 'account_id' => $account->ulid, 'remarks' => $over['remarks'] ?? $p->description]
-                + array_filter(['category_id' => $over['category_id'] ?? null], fn ($v): bool => $v !== null);
+                + array_filter([
+                    // Unless the accountant picked others: shop sales go under "Sales" and the payment method is the order's.
+                    'category_id' => $over['category_id'] ?? $this->defaultCategory($business, $p),
+                    'payment_mode_id' => $over['payment_mode_id'] ?? $this->paymentModeFor($business, $p),
+                ], fn ($v): bool => $v !== null);
             $entry = $this->entries->create($business, $actor, $book, $data, $ip, 'payments');
 
             $p->update(['status' => 'approved', 'book_id' => $book->id, 'entry_id' => $entry->id, 'decided_by' => $actor->id, 'decided_at' => now(), 'review_note' => $over['note'] ?? null]);
@@ -276,6 +282,58 @@ class IncomingPaymentService
 
             return $p;
         });
+    }
+
+    /** Money in from the shop is "Sales" (made when the business has none); a refund goes under "Customer refunds" when that exists. */
+    private function defaultCategory(Business $business, IncomingPayment $p): ?string
+    {
+        $named = fn (string $name) => Category::query()->forBusiness($business)->whereNull('archived_at')->whereRaw('lower(name) = ?', [strtolower($name)])->first();
+
+        if ($p->direction === 'out') {
+            return $named('Customer refunds')?->ulid;
+        }
+
+        $sales = $named('Sales') ?? Category::create([
+            'business_id' => $business->id, 'name' => 'Sales', 'kind' => 'in', 'class' => 'income', 'is_seeded' => false,
+            'sort' => (int) Category::query()->forBusiness($business)->max('sort') + 1,
+        ]);
+
+        return $sales->ulid;
+    }
+
+    /**
+     * The payment mode that matches how the order was paid: the shop's own name for it (EcoCash, Card...) when the
+     * business has a mode of that name, else Cash, Bank, Card, Mobile wallet or Wallet. Made when the business has none.
+     */
+    private function paymentModeFor(Business $business, IncomingPayment $p): ?string
+    {
+        $raw = strtolower(trim((string) ($p->details['payment']['method'] ?? $p->details['order']['payment_method'] ?? '')));
+        $raw = str_replace(['_', '-'], ' ', $raw);
+        $kind = $p->method;
+
+        if ($raw === '' && $kind === null) {
+            return null;
+        }
+
+        $label = match ($kind) {
+            'cash' => 'Cash', 'bank' => 'Bank', 'card' => 'Card', 'mobile' => 'Mobile wallet', 'wallet' => 'Wallet', default => 'Other',
+        };
+        $names = array_values(array_filter([$raw, match ($kind) {
+            'bank' => 'bank transfer', 'mobile' => 'mobile money', default => null,
+        }, strtolower($label)]));
+
+        $modes = PaymentMode::query()->forBusiness($business)->whereNull('archived_at')->get(['id', 'ulid', 'name']);
+
+        foreach ($names as $name) {
+            if ($found = $modes->first(fn ($m): bool => strtolower($m->name) === $name)) {
+                return $found->ulid;
+            }
+        }
+
+        return PaymentMode::create([
+            'business_id' => $business->id, 'name' => $label, 'is_seeded' => false,
+            'sort' => (int) PaymentMode::query()->forBusiness($business)->max('sort') + 1,
+        ])->ulid;
     }
 
     public function reject(Business $business, User $actor, IncomingPayment $p, ?string $note, ?string $ip): IncomingPayment

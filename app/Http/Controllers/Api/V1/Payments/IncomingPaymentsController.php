@@ -43,6 +43,7 @@ class IncomingPaymentsController extends Controller
             'book_id' => ['required', 'string', 'max:40'],
             'account_id' => ['nullable', 'string', 'max:40'],
             'category_id' => ['nullable', 'string', 'max:40'],
+            'payment_mode_id' => ['nullable', 'string', 'max:40'],
             'remarks' => ['nullable', 'string', 'max:1000'],
             'note' => ['nullable', 'string', 'max:300'],
         ]);
